@@ -288,3 +288,33 @@ on this PC).
   Streamline then shut down cleanly (NGX too). CallistoDLSS.log ends there: crash or no gameplay unknown.
   Next: user turns off the NVIDIA App overrides for the game; full log with FG off after gameplay
   (upscaler never started for them).
+
+## 1.0.5 (2026-12-25): unmapped build (2560x1440, 58% Balanced) — structural fallback and diagnostics
+
+Report on a game build where none of the 6 hardcoded EGS `2026-11-02` DXBC hashes (`0x1bf8ea52`,
+`0x1f086929`, `0xfb3b53e2`, `0x4e194ee4`, `0x34874c9f`, `0x04a2c218`) appear in `CallistoDLSS-frame-1.txt`:
+- DX12, `2560x1440`, `r.ScreenPercentage = 58` (`1488x836`), `r.DefaultFeature.AntiAliasing = 2` (TAA),
+  `r.PostProcessAAQuality = 4`, `r.FidelityFX.FSR2.Enabled = 0`, `r.TemporalAA.Upsampling = 1`,
+  `r.BasePassOutputsVelocity = 1`, `r.HDR.EnableHDROutput = 1`; FSR FG 2x initialized, zero `OnTaa` logs.
+- Right before the Bloom downsample chain (`cs7efcef44`, `160x90 -> ... -> 5x3`), both Frame 1 (`L6`) and
+  Frame 2 (`L4`) dispatch a 4-pass compute sequence:
+  1. `0x9727c631` — `DISPATCH 320 x 180 x 1` (reads `#50980 tex 1488x836 r11g11b10f: rt -> srv`)
+  2. `0x79a12b12` — `DISPATCH 93 x 53 x 1` (`1488/16 x ceil(836/16)`)
+  3. `0x271f69c7` — `DISPATCH 6 x 4 x 1` (reads `#814db 93x53 rgba16f`, `#81118 1488x836 r11g11b10f`)
+  4. `0x1e5d7b5a` — `DISPATCH 320 x 180 x 1` (reads `#8139a`/`#a78a4 2560x1440 r11g11b10f`, `#80d55 93x53 rgba16f`)
+- Because `Detailed()` in `src/main.cpp` returned `!kTsrMapped || IsTsr(id)` and `kTsrMapped` is `true`,
+  `F10` did not resolve descriptor tables or dump CBVs on unmapped shaders. The 4 hashes above cannot be
+  uniquely assigned to `kTaaMain` / `kTaaVelocityPass` / `kTaaSkippable` from barriers alone, so they are
+  not hardcoded yet.
+- Changes in 1.0.5:
+  - `src/common.hpp`: replaced scalar hashes with `kTaaMainIds[]`, `kTaaVelocityPassIds[]`,
+    `kTaaSkippableIds[]` and lookup helpers (preserving all EGS `2026-11-02` hashes).
+  - `src/main.cpp`: `Detailed()` now dumps all compute passes until the upscaler has evaluated a frame;
+    `OnBindPipeline` prints declared DXBC register masks; `ResolveTables` checks sampler/space/declared
+    before querying heap offsets; added `PipeHasCallistoResolveRegisters` (`t0-t7`, `u0-u3`) and
+    `PipeHasCallistoVelocityRegisters` (`t0-t1+`, `u0-u3`).
+  - `src/upscaler.cpp`: added `BoundReg`, `HasValidViewBuffer`, structural matchers for Callisto's
+    velocity dilation + multi-pass resolve (`t0-t7`, `u0-u3`) and stock UE single-pass TAA (`t0-t5`, `u0`)
+    with proper per-kind slot binding in `OnTaa()`; only skips pre-resolve passes on known velocity hashes;
+    arms one-shot `taa-diag` candidate logging after 180 presented frames without an upscaled frame.
+

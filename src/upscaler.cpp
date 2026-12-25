@@ -39,6 +39,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../third_party/reshade/utils/descriptor_tracking.hpp"
@@ -292,6 +293,36 @@ resource Bound(command_list* cl, const StageState& st, uint32_t param, uint32_t 
         dev->get_descriptor_heap_offset(st.tables[param], range.binding + (reg - range.dx_register_index), 0, &heap, &offset);
         const resource_view v = dt->get_resource_view(heap, offset);
         return v.handle ? dev->get_resource_from_view(v) : resource{0};
+    }
+    return {0};
+}
+
+// Like Bound, but searches every bound descriptor table for space-0 SRV (t#) or UAV (u#) register
+// <reg>. Call only for registers declared in the shader's ShaderDecl (undeclared slots in UE 4
+// may hold stale descriptors of freed resources).
+resource BoundReg(command_list* cl, const StageState& st, bool uav, uint32_t reg) {
+    device* dev = cl->get_device();
+    descriptor_tracking* dt = dev->get_private_data<descriptor_tracking>();
+    if (!dt) return {0};
+    for (uint32_t param = 0; param < st.tables.size(); ++param) {
+        if (!st.tables[param].handle) continue;
+        const pipeline_layout_param p = dt->get_pipeline_layout_param(st.layout, param);
+        if (p.type != pipeline_layout_param_type::descriptor_table || !p.descriptor_table.ranges) continue;
+        for (uint32_t r = 0; r < p.descriptor_table.count; ++r) {
+            const descriptor_range& range = p.descriptor_table.ranges[r];
+            if (range.dx_register_space != 0) continue;
+            const bool isUav = range.type == descriptor_type::unordered_access_view ||
+                               range.type == descriptor_type::buffer_unordered_access_view;
+            const bool isSrv = range.type == descriptor_type::shader_resource_view ||
+                               range.type == descriptor_type::buffer_shader_resource_view;
+            if (uav ? !isUav : !isSrv) continue;
+            if (reg < range.dx_register_index || reg - range.dx_register_index >= range.count) continue;
+            descriptor_heap heap = {0};
+            uint32_t offset = 0;
+            dev->get_descriptor_heap_offset(st.tables[param], range.binding + (reg - range.dx_register_index), 0, &heap, &offset);
+            const resource_view v = dt->get_resource_view(heap, offset);
+            return v.handle ? dev->get_resource_from_view(v) : resource{0};
+        }
     }
     return {0};
 }
@@ -1131,13 +1162,51 @@ void CameraFromView(const float* v, float* nearPlane, float* fovY) {
     }
 }
 
-// The game's TAA (kTaaMain): DLSS or FSR in its place. True if the game's dispatch is to be skipped.
-bool OnTaa(command_list* cl, ListState& s) {
+enum class TaaKind { kNone, kCallistoResolve, kUeSinglePass };
+
+std::unordered_set<uint32_t> g_matchedTaaIds;  // structurally matched shader IDs (g_mutex)
+std::atomic<bool> g_diagScan{false};           // logs candidate compute passes if TAA never matches
+std::atomic<uint64_t> g_noMatchPresents{0};    // consecutive presented frames with enabled && !g_evaluated
+
+// Validates root CBV 4 looks like UE's View uniform buffer (jitter row + ClipToPrevClip + rect).
+bool HasValidViewBuffer(command_list* cl, const StageState& st, float sizeOut[2] = nullptr) {
+    static std::vector<float> view(kViewScanFloats);
+    const uint32_t viewFloats = ReadConstantsUpTo(cl, st, 4, view.data(), kViewScanFloats);
+    if (viewFloats * 4u < kViewSize + 16) return false;
+    const float* v = view.data();
+    const float size[2] = {v[kViewSize / 4], v[kViewSize / 4 + 1]};
+    const float jitterClip[2] = {v[kViewJitter / 4], v[kViewJitter / 4 + 1]};
+    uint32_t rectMin[2] = {1, 1};
+    memcpy(rectMin, v + kViewRectMin / 4, 8);
+    const bool layoutOk = v[kViewToClipJitterRow / 4] == jitterClip[0] &&
+                          v[kViewToClipJitterRow / 4 + 1] == jitterClip[1] &&
+                          LooksLikeClipToPrevClip(v + kViewClipToPrevClip / 4);
+    if (!layoutOk || rectMin[0] || rectMin[1] || !(size[0] >= 16 && size[1] >= 16)) return false;
+    if (sizeOut) sizeOut[0] = size[0], sizeOut[1] = size[1];
+    return true;
+}
+
+// The game's TAA resolve (Callisto multi-pass or stock UE single-pass): DLSS or FSR in its place.
+// True if the game's dispatch is to be skipped.
+bool OnTaa(command_list* cl, ListState& s, TaaKind kind) {
     device* dev = cl->get_device();
-    const resource color = Bound(cl, s.compute, 0, kTaaColorReg), depth = Bound(cl, s.compute, 0, kTaaDepthReg),
-                   velocity = s.engineVelocity, output = Bound(cl, s.compute, 2, kTaaOutputReg),
-                   history = Bound(cl, s.compute, 2, kTaaHistoryReg);
-    s.engineVelocity = {0};  // this frame's; the next TAA run takes the next one
+    resource color = {0}, depth = {0}, velocity = {0}, output = {0}, history = {0};
+    if (kind == TaaKind::kCallistoResolve) {
+        color = BoundReg(cl, s.compute, false, kTaaColorReg);
+        depth = BoundReg(cl, s.compute, false, kTaaDepthReg);
+        velocity = s.engineVelocity;
+        s.engineVelocity = {0};  // this frame's; the next TAA run takes the next one
+        output = BoundReg(cl, s.compute, true, kTaaOutputReg);
+        history = BoundReg(cl, s.compute, true, kTaaHistoryReg);
+    } else if (kind == TaaKind::kUeSinglePass) {
+        color = BoundReg(cl, s.compute, false, 1);
+        depth = BoundReg(cl, s.compute, false, 2);
+        velocity = BoundReg(cl, s.compute, false, 3);
+        output = BoundReg(cl, s.compute, true, 0);
+        history = {0};  // stock UE single-pass writes output = history directly
+    } else {
+        return false;
+    }
     uint64_t outKey = 0;
     if (output.handle) {
         const resource_desc od = dev->get_resource_desc(output);
@@ -1344,35 +1413,232 @@ bool OnTaa(command_list* cl, ListState& s) {
     return true;  // the upscaler wrote the TAA's output: skip the game's dispatch
 }
 
-// Whether the bound compute shader is a TAA permutation: the known one, or one declaring the TAA's
-// registers with its binding shapes (1x1 exposure, HDR colour, depth, rg16 velocity, HDR history
-// and output). Checked once per shader id; logged.
-bool IsTaa(command_list* cl, ListState& s) {
-    if (s.computeId == kTaaMain) return true;
+// Whether the bound compute shader is Callisto's velocity dilation pass (known hash, or matching
+// t0 depth + t1 velocity + u0 velocity + u1 r16f + u2/u3 r32uint).
+bool IsCallistoVelocityPass(command_list* cl, ListState& s, bool* knownOut) {
+    if (IsKnownTaaVelocityPass(s.computeId)) {
+        *knownOut = true;
+        return true;
+    }
+    *knownOut = false;
     if (!s.computeId) return false;
-    static std::map<uint32_t, bool> verdict;
+    static std::map<uint32_t, bool> velVerdict;
+    auto it = velVerdict.find(s.computeId);
+    if (it != velVerdict.end()) return it->second;
+    if (!PipeHasCallistoVelocityRegisters(s.pipe)) {
+        if (velVerdict.size() < 256) velVerdict[s.computeId] = false;
+        return false;
+    }
+    device* dev = cl->get_device();
+    const resource t0 = BoundReg(cl, s.compute, false, 0);
+    const resource t1 = BoundReg(cl, s.compute, false, 1);
+    const resource u0 = BoundReg(cl, s.compute, true, 0);
+    const resource u1 = BoundReg(cl, s.compute, true, 1);
+    const resource u2 = BoundReg(cl, s.compute, true, 2);
+    const resource u3 = BoundReg(cl, s.compute, true, 3);
+    if (!t0.handle || !t1.handle || !u0.handle || !u1.handle || !u2.handle || !u3.handle)
+        return false;  // not decided: try again at its next dispatch
+    const resource_desc dt0 = dev->get_resource_desc(t0), dt1 = dev->get_resource_desc(t1);
+    const resource_desc du0 = dev->get_resource_desc(u0), du1 = dev->get_resource_desc(u1);
+    const resource_desc du2 = dev->get_resource_desc(u2), du3 = dev->get_resource_desc(u3);
+    const bool shapeOk = dt0.type == resource_type::texture_2d && dt1.type == resource_type::texture_2d &&
+                         du0.type == resource_type::texture_2d && du1.type == resource_type::texture_2d &&
+                         du2.type == resource_type::texture_2d && du3.type == resource_type::texture_2d &&
+                         dt0.texture.format == format::r32_g8_typeless && dt0.texture.width >= 16 &&
+                         dt0.texture.height >= 16 && IsVelocityFormat(du0.texture.format) &&
+                         du0.texture.width >= 16 && du0.texture.height >= 16 &&
+                         du1.texture.format == format::r16_float &&
+                         du2.texture.format == format::r32_uint &&
+                         du3.texture.format == format::r32_uint;
+    if (shapeOk && !IsVelocityFormat(dt1.texture.format) &&
+        (dt1.texture.width <= 16 || dt1.texture.height <= 16))
+        return false;  // camera-cut placeholder: retry on a normal frame
+    const bool match = shapeOk && IsVelocityFormat(dt1.texture.format);
+    if (velVerdict.size() < 256) velVerdict[s.computeId] = match;
+    if (match) {
+        g_matchedTaaIds.insert(s.computeId);
+        Log("TAA velocity pass permutation cs%08x taken (depth %ux%u, velocity %ux%u format %u)", s.computeId,
+            dt0.texture.width, dt0.texture.height, dt1.texture.width, dt1.texture.height,
+            static_cast<uint32_t>(dt1.texture.format));
+    }
+    return match;
+}
+
+// Whether the bound compute shader is a TAA resolve: a known hash, Callisto's custom multi-pass
+// resolve (t0-t7, u0-u3), or stock UE single-pass TAA (t0-t5, u0). Checked once per shader id;
+// transient View buffer failures do not poison the cache.
+TaaKind MatchTaa(command_list* cl, ListState& s) {
+    if (IsKnownTaaMain(s.computeId)) return TaaKind::kCallistoResolve;
+    if (!s.computeId) return TaaKind::kNone;
+    static std::map<uint32_t, TaaKind> verdict;
     auto it = verdict.find(s.computeId);
     if (it != verdict.end()) return it->second;
-    if (!PipeHasTaaRegisters(s.pipe)) return verdict[s.computeId] = false;
     device* dev = cl->get_device();
-    resource r[6];
-    for (uint32_t i = 0; i < 6; ++i) r[i] = Bound(cl, s.compute, 0, i);
-    const resource out = Bound(cl, s.compute, 2, 0);
-    for (const resource& x : r)
-        if (!x.handle) return false;  // not decided: try again at its next dispatch
-    if (!out.handle) return false;
-    resource_desc d[6];
-    for (uint32_t i = 0; i < 6; ++i) d[i] = dev->get_resource_desc(r[i]);
-    const resource_desc od = dev->get_resource_desc(out);
-    const bool match = d[0].texture.width == 1 && d[0].texture.height == 1 && IsHdrColor(d[1].texture.format) &&
-                       d[2].texture.format == format::r32_g8_typeless && IsVelocityFormat(d[3].texture.format) &&
-                       IsHdrColor(d[5].texture.format) && IsHdrColor(od.texture.format) &&
-                       od.texture.width >= d[1].texture.width && od.texture.height >= d[1].texture.height;
-    if (verdict.size() < 256) verdict[s.computeId] = match;
-    if (match)
-        Log("TAA permutation cs%08x taken (colour %ux%u -> output %ux%u)", s.computeId, d[1].texture.width,
-            d[1].texture.height, od.texture.width, od.texture.height);
-    return match;
+
+    if (PipeHasCallistoResolveRegisters(s.pipe)) {
+        resource t[6];
+        for (uint32_t i = 0; i < 6; ++i) t[i] = BoundReg(cl, s.compute, false, i);
+        const resource u0 = BoundReg(cl, s.compute, true, kTaaHistoryReg);
+        const resource u3 = BoundReg(cl, s.compute, true, kTaaOutputReg);
+        for (const resource& x : t)
+            if (!x.handle) return TaaKind::kNone;  // not decided yet
+        if (!u0.handle || !u3.handle) return TaaKind::kNone;
+        resource_desc d[6];
+        for (uint32_t i = 0; i < 6; ++i) d[i] = dev->get_resource_desc(t[i]);
+        const resource_desc du0 = dev->get_resource_desc(u0), du3 = dev->get_resource_desc(u3);
+        bool allTex = du0.type == resource_type::texture_2d && du3.type == resource_type::texture_2d;
+        for (const resource_desc& dd : d) allTex = allTex && dd.type == resource_type::texture_2d;
+        const bool match = allTex && IsHdrColor(d[0].texture.format) && d[0].texture.width >= 16 &&
+                           d[0].texture.height >= 16 && d[1].texture.format == format::r32_g8_typeless &&
+                           d[1].texture.width >= d[0].texture.width && d[1].texture.height >= d[0].texture.height &&
+                           d[2].texture.format == format::r8_unorm && d[4].texture.format == format::r8_unorm &&
+                           IsVelocityFormat(d[3].texture.format) && IsHdrColor(d[5].texture.format) &&
+                           IsHdrColor(du0.texture.format) && IsHdrColor(du3.texture.format) &&
+                           du3.texture.width >= d[0].texture.width && du3.texture.height >= d[0].texture.height &&
+                           du0.texture.width == du3.texture.width && du0.texture.height == du3.texture.height &&
+                           du0.texture.format == du3.texture.format;
+        if (!match) {
+            if (verdict.size() < 256) verdict[s.computeId] = TaaKind::kNone;
+            return TaaKind::kNone;
+        }
+        if (!HasValidViewBuffer(cl, s.compute)) return TaaKind::kNone;  // transient frame: retry later
+        if (verdict.size() < 256) verdict[s.computeId] = TaaKind::kCallistoResolve;
+        g_matchedTaaIds.insert(s.computeId);
+        Log("TAA resolve permutation cs%08x taken (Callisto multi-pass: colour %ux%u -> output %ux%u)",
+            s.computeId, d[0].texture.width, d[0].texture.height, du3.texture.width, du3.texture.height);
+        return TaaKind::kCallistoResolve;
+    }
+
+    if (PipeHasTaaRegisters(s.pipe)) {
+        resource r[6];
+        for (uint32_t i = 0; i < 6; ++i) r[i] = BoundReg(cl, s.compute, false, i);
+        const resource out = BoundReg(cl, s.compute, true, 0);
+        for (const resource& x : r)
+            if (!x.handle) return TaaKind::kNone;  // not decided: try again at its next dispatch
+        if (!out.handle) return TaaKind::kNone;
+        resource_desc d[6];
+        for (uint32_t i = 0; i < 6; ++i) d[i] = dev->get_resource_desc(r[i]);
+        const resource_desc od = dev->get_resource_desc(out);
+        bool allTex = od.type == resource_type::texture_2d;
+        for (const resource_desc& dd : d) allTex = allTex && dd.type == resource_type::texture_2d;
+        const bool match = allTex && d[0].texture.width == 1 && d[0].texture.height == 1 &&
+                           IsHdrColor(d[1].texture.format) && d[1].texture.width >= 16 &&
+                           d[1].texture.height >= 16 && d[2].texture.format == format::r32_g8_typeless &&
+                           IsVelocityFormat(d[3].texture.format) && IsHdrColor(d[5].texture.format) &&
+                           IsHdrColor(od.texture.format) && od.texture.width >= d[1].texture.width &&
+                           od.texture.height >= d[1].texture.height;
+        if (!match) {
+            if (verdict.size() < 256) verdict[s.computeId] = TaaKind::kNone;
+            return TaaKind::kNone;
+        }
+        if (!HasValidViewBuffer(cl, s.compute)) return TaaKind::kNone;  // transient frame: retry later
+        if (verdict.size() < 256) verdict[s.computeId] = TaaKind::kUeSinglePass;
+        g_matchedTaaIds.insert(s.computeId);
+        Log("TAA permutation cs%08x taken (UE single-pass: colour %ux%u -> output %ux%u)", s.computeId,
+            d[1].texture.width, d[1].texture.height, od.texture.width, od.texture.height);
+        return TaaKind::kUeSinglePass;
+    }
+
+    if (verdict.size() < 256) verdict[s.computeId] = TaaKind::kNone;
+    return TaaKind::kNone;
+}
+
+const char* ShortFormat(format f) {
+    switch (static_cast<uint32_t>(f)) {
+        case 10: return "rgba16f";
+        case 19: return "r32g8t";
+        case 20: return "d32s8";
+        case 24: return "rgb10a2";
+        case 26: return "r11g11b10f";
+        case 28: return "rgba8";
+        case 34: return "rg16f";
+        case 35: return "rg16u";
+        case 41: return "r32f";
+        case 42: return "r32ui";
+        case 49: return "rg8";
+        case 54: return "r16f";
+        case 61: return "r8";
+        case 87: return "bgra8";
+        default: return nullptr;
+    }
+}
+
+void AppendSlotDesc(char* buf, size_t cap, size_t& len, device* dev, char prefix, uint32_t reg, resource r) {
+    if (len + 4 >= cap) return;
+    if (!r.handle) {
+        len += snprintf(buf + len, cap - len, " %c%u=null", prefix, reg);
+        return;
+    }
+    const resource_desc d = dev->get_resource_desc(r);
+    if (d.type == resource_type::buffer) {
+        len += snprintf(buf + len, cap - len, " %c%u=buf(%llu)", prefix, reg,
+                        static_cast<unsigned long long>(d.buffer.size));
+        return;
+    }
+    if (const char* fn = ShortFormat(d.texture.format))
+        len += snprintf(buf + len, cap - len, " %c%u=%ux%u:%s", prefix, reg, d.texture.width, d.texture.height, fn);
+    else
+        len += snprintf(buf + len, cap - len, " %c%u=%ux%u:f%u", prefix, reg, d.texture.width, d.texture.height,
+                        static_cast<uint32_t>(d.texture.format));
+}
+
+// Logs candidate compute passes once each when TAA has never matched after N presented frames,
+// so an unmapped build's exact hash, dispatch dimensions, and declared register bindings are visible
+// directly in CallistoDLSS.log without risking stale descriptor dereferences.
+void LogCandidateDispatch(command_list* cl, const ListState& s, uint32_t x, uint32_t y, uint32_t z) {
+    if (!g_diagScan.load(std::memory_order_relaxed) || !s.computeId || static_cast<uint64_t>(x) * y < 16) return;
+    static std::unordered_set<uint32_t> diagLogged;
+    if (diagLogged.size() >= 48 || diagLogged.count(s.computeId)) return;
+
+    const ShaderDecl decl = PipeDecl(s.pipe);
+    if (!decl.valid) {
+        if (x >= 40 && y >= 20) {
+            diagLogged.insert(s.computeId);
+            Log("taa-diag cs%08x %ux%ux%u [not DXBC]", s.computeId, x, y, z);
+        }
+        return;
+    }
+
+    device* dev = cl->get_device();
+    resource srvs[16] = {};
+    resource uavs[8] = {};
+    bool interesting = false;
+    auto checkInteresting = [&](resource r) {
+        if (!r.handle || interesting) return;
+        const resource_desc d = dev->get_resource_desc(r);
+        if (d.type == resource_type::texture_2d && d.texture.width >= 320 && d.texture.height >= 180 &&
+            (IsHdrColor(d.texture.format) || d.texture.format == format::r32_g8_typeless ||
+             IsVelocityFormat(d.texture.format)))
+            interesting = true;
+    };
+    for (uint32_t i = 0; i < 16; ++i)
+        if (decl.HasSrv(i)) srvs[i] = BoundReg(cl, s.compute, false, i), checkInteresting(srvs[i]);
+    for (uint32_t i = 0; i < 8; ++i)
+        if (decl.HasUav(i)) uavs[i] = BoundReg(cl, s.compute, true, i), checkInteresting(uavs[i]);
+    if (!interesting) return;
+
+    if (diagLogged.empty())
+        Log("taa-diag: upscaler has not matched TAA after %llu presented frames; logging candidate compute passes "
+            "(press F10 in gameplay for a full per-pass capture)",
+            static_cast<unsigned long long>(g_noMatchPresents.load()));
+    diagLogged.insert(s.computeId);
+
+    float viewSize[2] = {0, 0};
+    const bool viewOk = HasValidViewBuffer(cl, s.compute, viewSize);
+    char viewStr[48];
+    if (viewOk) snprintf(viewStr, sizeof(viewStr), "ok(%.0fx%.0f)", viewSize[0], viewSize[1]);
+    else snprintf(viewStr, sizeof(viewStr), "no");
+
+    Log("taa-diag cs%08x %ux%ux%u decl(t=0x%llx u=0x%llx cb=0x%x) view=%s", s.computeId, x, y, z,
+        static_cast<unsigned long long>(decl.srv[0]), static_cast<unsigned long long>(decl.uav), decl.cb, viewStr);
+
+    char srvBuf[440] = "", uavBuf[280] = "";
+    size_t srvLen = 0, uavLen = 0;
+    for (uint32_t i = 0; i < 16; ++i)
+        if (decl.HasSrv(i)) AppendSlotDesc(srvBuf, sizeof(srvBuf), srvLen, dev, 't', i, srvs[i]);
+    for (uint32_t i = 0; i < 8; ++i)
+        if (decl.HasUav(i)) AppendSlotDesc(uavBuf, sizeof(uavBuf), uavLen, dev, 'u', i, uavs[i]);
+    Log("taa-diag cs%08x   SRV:[%s] UAV:[%s]", s.computeId, srvLen ? srvBuf + 1 : "", uavLen ? uavBuf + 1 : "");
 }
 
 bool g_lastTaaUpscaled = false;  // the last TAA resolve was the upscaler's (g_mutex)
@@ -1386,27 +1652,28 @@ bool OnDispatch(command_list* cl, uint32_t x, uint32_t y, uint32_t z) {
     ListState* s = State(cl);
     if (!s) return false;
     std::lock_guard<std::recursive_mutex> lock(g_mutex);
-    (void)x, (void)y, (void)z;
-    if (s->computeId == kTaaVelocityPass) {
-        s->engineVelocity = Bound(cl, s->compute, 0, 1);  // UE's velocity, for our motion vectors
-        const resource_desc vd = cl->get_device()->get_resource_desc(s->engineVelocity);
+    bool knownVel = false;
+    if (IsCallistoVelocityPass(cl, *s, &knownVel)) {
+        s->engineVelocity = BoundReg(cl, s->compute, false, 1);  // UE's velocity, for our motion vectors
+        const resource_desc vd = s->engineVelocity.handle ? cl->get_device()->get_resource_desc(s->engineVelocity)
+                                                          : resource_desc{};
         static int logged = 0;
         if (!logged++)
-            Log("TAA velocity pass: UE velocity %ux%u format %u", vd.texture.width, vd.texture.height,
-                static_cast<uint32_t>(vd.texture.format));
-        // The game's TAA up to the resolve is wasted work while the upscaler writes the resolve's
-        // output. Skipped only after an upscaled resolve and with a real velocity buffer (camera
-        // cuts bind a 1x1 placeholder, and the game's TAA takes those frames), so the game's TAA
-        // never resolves from passes that didn't run, short of the upscaler failing mid-frame.
-        s->skipTaa = g_lastTaaUpscaled && IsVelocityFormat(vd.texture.format) && vd.texture.width > 16;
+            Log("TAA velocity pass (cs%08x): UE velocity %ux%u format %u", s->computeId, vd.texture.width,
+                vd.texture.height, static_cast<uint32_t>(vd.texture.format));
+        // Only skip pre-resolve passes on known builds whose skippable intermediate hashes are mapped.
+        s->skipTaa = knownVel && g_lastTaaUpscaled && IsVelocityFormat(vd.texture.format) && vd.texture.width > 16;
         if (s->skipTaa && !g_skipLogged) g_skipLogged = true, Log("the game's TAA passes before the resolve skipped");
         return s->skipTaa;
     }
-    if (s->skipTaa)
-        for (uint32_t id : kTaaSkippable)
-            if (s->computeId == id) return true;
-    if (!IsTaa(cl, *s)) return false;
-    const bool upscaled = OnTaa(cl, *s);
+    if (s->skipTaa && IsKnownTaaSkippable(s->computeId)) return true;
+    const TaaKind kind = MatchTaa(cl, *s);
+    if (kind == TaaKind::kNone) {
+        if (g_diagScan.load(std::memory_order_relaxed)) LogCandidateDispatch(cl, *s, x, y, z);
+        return false;
+    }
+    const bool upscaled = OnTaa(cl, *s, kind);
+    if (!upscaled && g_diagScan.load(std::memory_order_relaxed)) LogCandidateDispatch(cl, *s, x, y, z);
     g_lastTaaUpscaled = upscaled;
     s->skipTaa = false;
     return upscaled;
@@ -1762,6 +2029,12 @@ void LogStats() {
 
 void OnPresent(command_queue*, swapchain*, const rect*, const rect*, uint32_t, const rect*) {
     ++g_presents;
+    if (g_set.enabled && g_evaluated.load(std::memory_order_relaxed) == 0) {
+        if (++g_noMatchPresents >= 180) g_diagScan.store(true, std::memory_order_relaxed);
+    } else {
+        g_noMatchPresents = 0;
+        g_diagScan.store(false, std::memory_order_relaxed);
+    }
     LogStats();
     UpdateResolution();
     HWND fg = GetForegroundWindow();
@@ -2027,6 +2300,13 @@ void DrawUpscalerStatus() {
                                 static_cast<unsigned long long>(g_rrEvaluated.load()),
                                 g_dn.off.load() ? "off (Ray Reconstruction denoises)" : "the game's");
     }
+}
+
+bool UpscalerHasEvaluated() { return g_evaluated.load(std::memory_order_relaxed) > 0; }
+
+bool IsMatchedTaaShader(uint32_t id) {
+    std::lock_guard<std::recursive_mutex> lock(g_mutex);
+    return g_matchedTaaIds.count(id) != 0;
 }
 
 }  // namespace rd

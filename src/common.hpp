@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <string>
 
+#include "dxbc.hpp"
+
 struct ID3D12GraphicsCommandList;
 struct ID3D12Resource;
 
@@ -24,10 +26,22 @@ const std::wstring& ExeDir();
 
 // FNV-1a of a compute pipeline's shader bytecode (0 if unknown): stable across runs.
 uint32_t PipeId(reshade::api::pipeline pipe);
-// True if the compute shader declares exactly t0-t5 and u0 (DXBC), the TAA's registers: only then
-// are its bindings read to check whether it's a TAA permutation (undeclared slots can hold
-// descriptors of freed resources).
+// Declared DXBC registers of a compute pipeline (valid is false for DXIL/unknown shaders).
+ShaderDecl PipeDecl(reshade::api::pipeline pipe);
+// True if the compute shader declares exactly t0-t5 and u0 (DXBC), stock UE 4.25/4.27's TAA
+// registers: only then are its bindings read to check whether it's a TAA permutation (undeclared
+// slots can hold descriptors of freed resources).
 bool PipeHasTaaRegisters(reshade::api::pipeline pipe);
+// True if the compute shader declares exactly t0-t7 and u0-u3 (DXBC), Callisto's custom resolve
+// pass registers.
+bool PipeHasCallistoResolveRegisters(reshade::api::pipeline pipe);
+// True if the compute shader declares at least t0-t1 and exactly u0-u3 (DXBC), Callisto's custom
+// velocity dilation pass registers.
+bool PipeHasCallistoVelocityRegisters(reshade::api::pipeline pipe);
+// True once the upscaler has evaluated at least one frame (used to decide F10 capture detail).
+bool UpscalerHasEvaluated();
+// True if <id> was structurally matched as a TAA velocity or resolve pass at runtime.
+bool IsMatchedTaaShader(uint32_t id);
 
 // The upscaler's compute shaders. True Colors (UE 4.25) upscales with TAA/TAAU, not TSR, so
 // these are placeholders until a frame capture maps the passes (docs/FINDINGS.md); while
@@ -44,16 +58,39 @@ constexpr bool kTagAtRecord = false;
 // (rgba16f, translucency already composited), t2 depth, t3 velocity (rg16unorm), t4 stencil,
 // t5 history; u0 output (= next frame's history); root CBV 3 its parameters, 4 the View buffer.
 // The Callisto Protocol (UE 4.27.2, Striking Distance's fork) has a TAA of its own in seven compute
-// passes (capture 2026-11-12, docs/FINDINGS.md). kTaaMain is its last, the resolve: t0 scene colour
-// (r11g11b10f), t1 depth, u3 the output post-processing reads, u0 next frame's history (ping-pong);
-// root CBV 4 the View buffer. UE's velocity (rg16unorm) is only bound earlier, at t1 of the
-// velocity dilation pass kTaaVelocityPass, in the same command list.
-constexpr uint32_t kTaaMain = 0x1bf8ea52;
-constexpr uint32_t kTaaVelocityPass = 0x1f086929;
+// passes (EGS capture 2026-11-12, docs/FINDINGS.md). kTaaMainIds holds its last pass, the resolve:
+// t0 scene colour (r11g11b10f), t1 depth, u3 the output post-processing reads, u0 next frame's
+// history (ping-pong); root CBV 4 the View buffer. UE's velocity (rg16unorm) is only bound earlier,
+// at t1 of the velocity dilation pass in kTaaVelocityPassIds, in the same command list.
+// Append hashes from other builds/storefronts once their exact pass roles are confirmed by capture.
+constexpr uint32_t kTaaMainIds[] = {
+    0x1bf8ea52,  // EGS (2026-11-02)
+};
+constexpr uint32_t kTaaVelocityPassIds[] = {
+    0x1f086929,  // EGS (2026-11-02)
+};
 constexpr uint32_t kTaaColorReg = 0, kTaaDepthReg = 1, kTaaOutputReg = 3, kTaaHistoryReg = 0;
 // The TAA's passes between the velocity pass and the resolve, whose results only the TAA itself
-// reads (capture 2026-11-12): skipped, with the velocity pass, while the upscaler takes the resolve.
-constexpr uint32_t kTaaSkippable[] = {0xfb3b53e2, 0x4e194ee4, 0x34874c9f, 0x04a2c218};
+// reads (EGS capture 2026-11-12): skipped, with the velocity pass, while the upscaler takes the resolve.
+constexpr uint32_t kTaaSkippableIds[] = {
+    0xfb3b53e2, 0x4e194ee4, 0x34874c9f, 0x04a2c218,  // EGS (2026-11-02)
+};
+
+inline bool IsKnownTaaMain(uint32_t id) {
+    for (uint32_t x : kTaaMainIds)
+        if (x == id) return true;
+    return false;
+}
+inline bool IsKnownTaaVelocityPass(uint32_t id) {
+    for (uint32_t x : kTaaVelocityPassIds)
+        if (x == id) return true;
+    return false;
+}
+inline bool IsKnownTaaSkippable(uint32_t id) {
+    for (uint32_t x : kTaaSkippableIds)
+        if (x == id) return true;
+    return false;
+}
 constexpr uint32_t kTsrClearPrevTextures = 0xdead0001;
 constexpr uint32_t kTsrForwardScatterDepth = 0xdead0002;
 constexpr uint32_t kTsrDilateVelocity = 0xdead0003;

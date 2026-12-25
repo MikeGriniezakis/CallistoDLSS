@@ -1,0 +1,46 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - master
+      - 'fix/**'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Build CallistoDLSS.addon64 with MSVC
+        shell: pwsh
+        run: .\build.ps1
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: CallistoDLSS-addon64
+          path: |
+            bin/CallistoDLSS.addon64
+            bin/obj/CallistoDLSS.pdb
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $notes = (git tag -l --format='%(contents)' $tag) -join "`n"
+          if (-not $notes.Trim()) { $notes = "CallistoDLSS $tag" }
+          gh release create $tag bin/CallistoDLSS.addon64 bin/obj/CallistoDLSS.pdb --title "CallistoDLSS $tag" --notes $notes

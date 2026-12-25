@@ -225,18 +225,13 @@ struct ListLog {
     uint32_t draws = 0;    // consecutive draws not yet written
 };
 
-// TSR's compute shaders in this game build (stable across runs; docs/FINDINGS.md), in order.
-const uint32_t kTsrShaders[] = {rd::kTaaVelocityPass, rd::kTaaMain};
-
 bool IsTsr(uint32_t id) {
-    for (uint32_t t : kTsrShaders)
-        if (t == id) return true;
-    return false;
+    return rd::IsKnownTaaVelocityPass(id) || rd::IsKnownTaaMain(id) || rd::IsMatchedTaaShader(id);
 }
 
-// Whether a compute pass gets its bound textures and constants written: TSR's once they are known,
-// every one until then.
-bool Detailed(uint32_t id) { return !rd::kTsrMapped || IsTsr(id); }
+// Write bound textures and constants for known/matched TAA passes, or for every compute pass
+// until the upscaler has evaluated a frame (so F10 captures full bindings on unmapped builds).
+bool Detailed(uint32_t id) { return !rd::kTsrMapped || !rd::UpscalerHasEvaluated() || IsTsr(id); }
 
 // Constant buffers already written in this capture (buffer and offset): the View uniform buffer is
 // bound to most passes, so it's written once per frame.
@@ -317,7 +312,21 @@ void OnBindPipeline(command_list* cl, pipeline_stage stages, pipeline pipe) {
         g_listPipe[cl->get_native()] = id;
         g_listPipeHandle[cl->get_native()] = pipe.handle;
     }
-    Add(cl, Format("compute pipeline cs%08x%s", id, IsTsr(id) ? " (TAA)" : ""));
+    const ShaderDecl decl = PipeDecl(pipe.handle);
+    std::string regInfo;
+    if (!decl.valid) {
+        regInfo = " [not DXBC]";
+    } else if (decl.srv[1]) {
+        regInfo = Format(" [t=0x%llx:%016llx u=0x%llx cb=0x%x]",
+                         static_cast<unsigned long long>(decl.srv[1]),
+                         static_cast<unsigned long long>(decl.srv[0]),
+                         static_cast<unsigned long long>(decl.uav), decl.cb);
+    } else {
+        regInfo = Format(" [t=0x%llx u=0x%llx cb=0x%x]",
+                         static_cast<unsigned long long>(decl.srv[0]),
+                         static_cast<unsigned long long>(decl.uav), decl.cb);
+    }
+    Add(cl, Format("compute pipeline cs%08x%s%s", id, IsTsr(id) ? " (TAA)" : "", regInfo.c_str()));
 }
 
 bool OnDispatch(command_list* cl, uint32_t x, uint32_t y, uint32_t z) {
@@ -395,10 +404,14 @@ void OnPushDescriptors(command_list* cl, shader_stage stages, pipeline_layout, u
     if (!Recording()) return;
     device* dev = cl->get_device();
     bool tsr = false;
+    uint32_t pipeId = 0;
     if ((stages & shader_stage::compute) != 0 && u.type == descriptor_type::constant_buffer) {
         std::lock_guard<std::mutex> lock(g_capMutex);
         auto it = g_listPipe.find(cl->get_native());
-        tsr = it != g_listPipe.end() && Detailed(it->second);
+        if (it != g_listPipe.end()) {
+            pipeId = it->second;
+            tsr = Detailed(pipeId);
+        }
     }
     const char* st = (stages & shader_stage::compute) != 0 ? "cs" : "gfx";
     std::string s = Format("push %s param %u at %u:", st, param, u.binding);
@@ -431,7 +444,7 @@ void OnPushDescriptors(command_list* cl, shader_stage stages, pipeline_layout, u
     Add(cl, s);
     if (tsr)
         for (uint32_t i = 0; i < u.count && i < 4; ++i)
-            DumpConstants(cl, param, static_cast<const buffer_range*>(u.descriptors)[i], rd::kTsrMapped);
+            DumpConstants(cl, param, static_cast<const buffer_range*>(u.descriptors)[i], IsTsr(pipeId));
 }
 
 char RegisterLetter(descriptor_type t) {
@@ -470,16 +483,16 @@ void ResolveTables(command_list* cl, pipeline_layout layout, uint32_t first, uin
             const descriptor_range& range = p.descriptor_table.ranges[r];
             const uint32_t n = range.count > 48 ? 48 : range.count;  // unbounded ranges: the first 48
             for (uint32_t k = 0; k < n; ++k) {
-                descriptor_heap heap = {0};
-                uint32_t offset = 0;
-                dev->get_descriptor_heap_offset(tables[i], range.binding + k, 0, &heap, &offset);
-                std::string what;
-                if (range.type == descriptor_type::sampler) continue;
+                if (range.type == descriptor_type::sampler || range.dx_register_space != 0) continue;
                 const uint32_t reg = range.dx_register_index + k;
                 const bool declared = range.type == descriptor_type::constant_buffer ? decl.HasCb(reg)
                                       : RegisterLetter(range.type) == 'u'          ? decl.HasUav(reg)
                                                                                    : decl.HasSrv(reg);
-                if (!declared || range.dx_register_space != 0) continue;
+                if (!declared) continue;
+                descriptor_heap heap = {0};
+                uint32_t offset = 0;
+                dev->get_descriptor_heap_offset(tables[i], range.binding + k, 0, &heap, &offset);
+                std::string what;
                 if (range.type == descriptor_type::constant_buffer) {
                     const buffer_range b = dt->get_buffer_range(heap, offset);
                     if (!b.buffer.handle) continue;
@@ -676,9 +689,21 @@ const std::wstring& ExeDir() { return g_exeDir; }
 
 uint32_t PipeId(pipeline pipe) { return ::PipeId(pipe); }
 
+ShaderDecl PipeDecl(pipeline pipe) { return ::PipeDecl(pipe.handle); }
+
 bool PipeHasTaaRegisters(pipeline pipe) {
-    const ShaderDecl d = PipeDecl(pipe.handle);
+    const ShaderDecl d = ::PipeDecl(pipe.handle);
     return d.valid && d.srv[0] == 0x3f && d.srv[1] == 0 && d.uav == 1;
+}
+
+bool PipeHasCallistoResolveRegisters(pipeline pipe) {
+    const ShaderDecl d = ::PipeDecl(pipe.handle);
+    return d.valid && d.srv[0] == 0xff && d.srv[1] == 0 && d.uav == 0x0f;
+}
+
+bool PipeHasCallistoVelocityRegisters(pipeline pipe) {
+    const ShaderDecl d = ::PipeDecl(pipe.handle);
+    return d.valid && (d.srv[0] & 0x03) == 0x03 && d.srv[1] == 0 && d.uav == 0x0f;
 }
 
 }  // namespace rd
