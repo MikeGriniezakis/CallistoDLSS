@@ -28,9 +28,9 @@ const std::wstring& ExeDir();
 uint32_t PipeId(reshade::api::pipeline pipe);
 // Declared DXBC registers of a compute pipeline (valid is false for DXIL/unknown shaders).
 ShaderDecl PipeDecl(reshade::api::pipeline pipe);
-// True if the compute shader declares exactly t0-t5 and u0 (DXBC), stock UE 4.25/4.27's TAA
-// registers: only then are its bindings read to check whether it's a TAA permutation (undeclared
-// slots can hold descriptors of freed resources).
+// True if the compute shader declares t0-t5 (optionally t6-t7) and u0 (optionally u1) (DXBC),
+// stock UE 4.25/4.27's single-pass TAA/TAAU registers: only then are its bindings read to check
+// whether it's a TAA permutation (undeclared slots can hold descriptors of freed resources).
 bool PipeHasTaaRegisters(reshade::api::pipeline pipe);
 // True if the compute shader declares exactly t0-t7 and u0-u3 (DXBC), Callisto's custom resolve
 // pass registers.
@@ -69,6 +69,12 @@ constexpr uint32_t kTaaMainIds[] = {
 constexpr uint32_t kTaaVelocityPassIds[] = {
     0x1f086929,  // EGS (2026-11-02)
 };
+// Known stock UE 4.27 single-pass TAA/TAAU shaders (t0 exposure, t1 colour, t2 depth, t3 velocity,
+// t4 stencil, t5 history, optional t6 r8 history metadata; u0 output, optional u1 r8 metadata;
+// root CBV 4 View).
+constexpr uint32_t kTaaSinglePassIds[] = {
+    0x9727c631,  // UE 4.27 TAAU (t0-t6, u0-u1; 2560x1440 58%, capture 2026-12-25)
+};
 constexpr uint32_t kTaaColorReg = 0, kTaaDepthReg = 1, kTaaOutputReg = 3, kTaaHistoryReg = 0;
 // The TAA's passes between the velocity pass and the resolve, whose results only the TAA itself
 // reads (EGS capture 2026-11-12): skipped, with the velocity pass, while the upscaler takes the resolve.
@@ -78,6 +84,11 @@ constexpr uint32_t kTaaSkippableIds[] = {
 
 inline bool IsKnownTaaMain(uint32_t id) {
     for (uint32_t x : kTaaMainIds)
+        if (x == id) return true;
+    return false;
+}
+inline bool IsKnownTaaSinglePass(uint32_t id) {
+    for (uint32_t x : kTaaSinglePassIds)
         if (x == id) return true;
     return false;
 }

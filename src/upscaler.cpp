@@ -1469,6 +1469,7 @@ bool IsCallistoVelocityPass(command_list* cl, ListState& s, bool* knownOut) {
 // transient View buffer failures do not poison the cache.
 TaaKind MatchTaa(command_list* cl, ListState& s) {
     if (IsKnownTaaMain(s.computeId)) return TaaKind::kCallistoResolve;
+    if (IsKnownTaaSinglePass(s.computeId)) return TaaKind::kUeSinglePass;
     if (!s.computeId) return TaaKind::kNone;
     static std::map<uint32_t, TaaKind> verdict;
     auto it = verdict.find(s.computeId);
@@ -1510,18 +1511,30 @@ TaaKind MatchTaa(command_list* cl, ListState& s) {
     }
 
     if (PipeHasTaaRegisters(s.pipe)) {
+        const ShaderDecl decl = PipeDecl(s.pipe);
         resource r[6];
         for (uint32_t i = 0; i < 6; ++i) r[i] = BoundReg(cl, s.compute, false, i);
         const resource out = BoundReg(cl, s.compute, true, 0);
         for (const resource& x : r)
             if (!x.handle) return TaaKind::kNone;  // not decided: try again at its next dispatch
         if (!out.handle) return TaaKind::kNone;
+        resource u1 = {0};
+        if (decl.HasUav(1)) {
+            u1 = BoundReg(cl, s.compute, true, 1);
+            if (!u1.handle) return TaaKind::kNone;  // not decided: try again at its next dispatch
+        }
         resource_desc d[6];
         for (uint32_t i = 0; i < 6; ++i) d[i] = dev->get_resource_desc(r[i]);
         const resource_desc od = dev->get_resource_desc(out);
         bool allTex = od.type == resource_type::texture_2d;
         for (const resource_desc& dd : d) allTex = allTex && dd.type == resource_type::texture_2d;
-        const bool match = allTex && d[0].texture.width == 1 && d[0].texture.height == 1 &&
+        bool u1Ok = true;
+        if (decl.HasUav(1)) {
+            const resource_desc u1d = dev->get_resource_desc(u1);
+            u1Ok = u1d.type == resource_type::texture_2d && u1d.texture.format == format::r8_unorm &&
+                   u1d.texture.width == od.texture.width && u1d.texture.height == od.texture.height;
+        }
+        const bool match = allTex && u1Ok && d[0].texture.width == 1 && d[0].texture.height == 1 &&
                            IsHdrColor(d[1].texture.format) && d[1].texture.width >= 16 &&
                            d[1].texture.height >= 16 && d[2].texture.format == format::r32_g8_typeless &&
                            IsVelocityFormat(d[3].texture.format) && IsHdrColor(d[5].texture.format) &&

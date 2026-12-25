@@ -318,3 +318,26 @@ Report on a game build where none of the 6 hardcoded EGS `2026-11-02` DXBC hashe
     with proper per-kind slot binding in `OnTaa()`; only skips pre-resolve passes on known velocity hashes;
     arms one-shot `taa-diag` candidate logging after 180 presented frames without an upscaled frame.
 
+## 1.0.6 (2026-12-25): `taa-diag` identified `cs9727c631` (UE 4.27 single-pass TAAU, `t0-t6`, `u0-u1`)
+
+The v1.0.5 `CallistoDLSS.log` run (`2560x1440`, 58% Balanced, `1488x836`) dumped the exact bindings
+for the 4-pass sequence before Bloom (`cs7efcef44`):
+- **`cs9727c631`** (`320x180x1`, `decl(t=0x7f u=0x3 cb=0x3)`, `view=ok(1485x836)`) — **UE 4.27 single-pass
+  `TemporalAA.usf` (TAAU)** with an extra `r8` history metadata channel:
+  - `SRV`: `t0=1x1:f2` (exposure), `t1=1488x836:r11g11b10f` (scene colour), `t2=1488x836:r32g8t` (depth),
+    `t3=1488x836:rg16u` (velocity), `t4=1488x836:r32g8t` (stencil), `t5=2560x1440:r11g11b10f` (history
+    colour), `t6=2560x1440:r8` (history metadata)
+  - `UAV`: `u0=2560x1440:r11g11b10f` (output/next history), `u1=2560x1440:r8` (next history metadata)
+- `cs79a12b12` (`93x53x1`, `t0=rg16u t1=r32g8t -> u0=r11g11b10f u1=rgba16f`), `cs271f69c7` (`6x4x1`), and
+  `cs1e5d7b5a` (`320x180x1`, reads `u0` from `cs9727c631`) are UE 4.27 Motion Blur (VelocityFlatten,
+  TileMax, MotionBlur main), not Callisto's custom multi-pass TAA.
+- Why v1.0.5 missed `cs9727c631`: `PipeHasTaaRegisters` required exact `srv[0] == 0x3f && uav == 1`,
+  rejecting `t6` (`0x7f`) and `u1` (`0x3`).
+- Changes in 1.0.6:
+  - `src/common.hpp`: added `kTaaSinglePassIds[] = {0x9727c631}` and `IsKnownTaaSinglePass()`.
+  - `src/main.cpp`: added `rd::IsKnownTaaSinglePass(id)` to `IsTsr()`; widened `PipeHasTaaRegisters()`
+    to accept `t0-t5` (optional `t6-t7`) and `u0` (optional `u1`).
+  - `src/upscaler.cpp`: added `IsKnownTaaSinglePass` fast path to `MatchTaa()` and verified that when
+    `u1` is declared in the UE single-pass branch it is a `texture_2d` `r8_unorm` matching `u0`'s size.
+
+

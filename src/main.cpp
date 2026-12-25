@@ -226,7 +226,8 @@ struct ListLog {
 };
 
 bool IsTsr(uint32_t id) {
-    return rd::IsKnownTaaVelocityPass(id) || rd::IsKnownTaaMain(id) || rd::IsMatchedTaaShader(id);
+    return rd::IsKnownTaaVelocityPass(id) || rd::IsKnownTaaMain(id) || rd::IsKnownTaaSinglePass(id) ||
+           rd::IsMatchedTaaShader(id);
 }
 
 // Write bound textures and constants for known/matched TAA passes, or for every compute pass
@@ -693,7 +694,8 @@ ShaderDecl PipeDecl(pipeline pipe) { return ::PipeDecl(pipe.handle); }
 
 bool PipeHasTaaRegisters(pipeline pipe) {
     const ShaderDecl d = ::PipeDecl(pipe.handle);
-    return d.valid && d.srv[0] == 0x3f && d.srv[1] == 0 && d.uav == 1;
+    return d.valid && (d.srv[0] & 0x3f) == 0x3f && (d.srv[0] & ~0xffull) == 0 && d.srv[1] == 0 &&
+           (d.uav == 0x1 || d.uav == 0x3);
 }
 
 bool PipeHasCallistoResolveRegisters(pipeline pipe) {
